@@ -27,11 +27,26 @@ query CalendarMeals($breakfast: String!, $lunch: String!, $start: String!, $end:
 }
 
 fragment DatedItems on MenuType {
+    listMenuIDs
     items(start_date: $start, end_date: $end) {
         date
         hidden
         product {
+            id
             name
+        }
+    }
+}
+"""
+
+LIST_MENU_QUERY = """
+query DailyEntrees($id: String!) {
+    menu(id: $id) {
+        name
+        items {
+            product {
+                id
+            }
         }
     }
 }
@@ -54,14 +69,8 @@ def parse_args():
     return parser.parse_args()
 
 
-def fetch_menus(breakfast_id: str, lunch_id: str, start: date, end: date) -> dict:
-    variables = {
-        "breakfast": breakfast_id,
-        "lunch": lunch_id,
-        "start": start.strftime("%m/%d/%Y"),
-        "end": end.strftime("%m/%d/%Y"),
-    }
-    response = requests.post(API_URL, json={"query": MENU_QUERY, "variables": variables}, timeout=60)
+def query_menu_api(query: str, variables: dict[str, str]) -> dict:
+    response = requests.post(API_URL, json={"query": query, "variables": variables}, timeout=60)
     response.raise_for_status()
     payload = response.json()
     if payload.get("errors"):
@@ -70,21 +79,53 @@ def fetch_menus(breakfast_id: str, lunch_id: str, start: date, end: date) -> dic
     return payload["data"]
 
 
-def extract_meals(data: dict, start: date, end: date) -> list[dict]:
-    """Group visible dishes by school date and meal."""
+def fetch_menus(breakfast_id: str, lunch_id: str, start: date, end: date) -> dict:
+    return query_menu_api(MENU_QUERY, {
+        "breakfast": breakfast_id,
+        "lunch": lunch_id,
+        "start": start.strftime("%m/%d/%Y"),
+        "end": end.strftime("%m/%d/%Y"),
+    })
+
+
+def fetch_daily_entree_ids(data: dict) -> dict[str, set[str]]:
+    """Read the school's standing entrée choices from its attached menu lists."""
+    daily_entrees: dict[str, set[str]] = {}
+    for meal, menu in data.items():
+        daily_entrees[meal] = set()
+        for menu_id in (menu or {}).get("listMenuIDs") or []:
+            if not menu_id:
+                continue
+            list_menu = query_menu_api(LIST_MENU_QUERY, {"id": menu_id})["menu"]
+            if not list_menu:
+                continue
+            title = " ".join((list_menu.get("name") or "").casefold().split())
+            title = title.replace("entrée", "entree")
+            if title in (f"daily {meal} entree", f"daily {meal} entree choices"):
+                daily_entrees[meal].update(
+                    item["product"]["id"] for item in list_menu["items"] if item.get("product")
+                )
+    return daily_entrees
+
+
+def extract_meals(
+    data: dict, start: date, end: date, daily_entrees: dict[str, set[str]]
+) -> list[dict]:
+    """Group visible dishes by school date and meal, excluding standing entrées."""
     meals_by_date_and_session: dict[tuple[date, str], list[str]] = {}
     for session in ("Breakfast", "Lunch"):
         menu = data.get(session.lower())
         if not isinstance(menu, dict) or not isinstance(menu.get("items"), list):
             raise ValueError(f"School Nutrition & Fitness response is missing {session.lower()} items")
 
+        daily_ids = daily_entrees[session.lower()]
         for item in menu["items"]:
             if item.get("hidden") in (True, "1"):
                 continue
 
             product = item.get("product") or {}
             name = (product.get("name") or "").strip()
-            if not name or name.casefold() == "no school today":
+            if not name or name.casefold() == "no school today" or product.get("id") in daily_ids:
                 continue
 
             meal_date = datetime.strptime(item["date"], "%m/%d/%Y").date()
@@ -142,7 +183,8 @@ def main():
 
     print(f"School Nutrition & Fitness → iCal  |  window {start} … {end}")
     data = fetch_menus(args.breakfast_menu_type_id, args.lunch_menu_type_id, start, end)
-    meals = extract_meals(data, start, end)
+    daily_entrees = fetch_daily_entree_ids(data)
+    meals = extract_meals(data, start, end, daily_entrees)
     print(f"  Extracted {len(meals)} meal events")
 
     if not meals:
