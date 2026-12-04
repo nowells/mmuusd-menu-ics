@@ -1,145 +1,109 @@
 #!/usr/bin/env python3
-"""
-Fetch school meal menus from the LinqConnect (formerly Titan Schools) API
-and produce an iCalendar (.ics) feed.
-
-Usage:
-    python generate_ical.py                          # uses defaults / env vars
-    python generate_ical.py --building-id X --district-id Y
-"""
+"""Fetch School Nutrition & Fitness menus and produce an iCalendar feed."""
 
 import argparse
-import json
 import os
-import sys
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from hashlib import sha256
 
 import requests
 from icalendar import Calendar, Event
 
-# ── defaults (override via env vars or CLI flags) ──────────────────────────
-DEFAULT_BUILDING_ID = "930a6424-06f4-ed11-84af-fa270f46f553"
-DEFAULT_DISTRICT_ID = "d9bd5361-fbf3-ed11-84ae-8f8c34831c13"
-API_BASE = "https://api.linqconnect.com/api/FamilyMenu"
-LOOKBACK_DAYS = 7       # include recent past so the calendar isn't empty if you subscribe mid-week
-LOOKAHEAD_DAYS = 21      # ~3 months ahead — the API usually only has data a few weeks out
+API_URL = "https://api.schoolnutritionandfitness.com/graphql"
+BREAKFAST_MENU_TYPE_ID = "65aa6fbae96f1e652e043ee1"
+LUNCH_MENU_TYPE_ID = "65aa6fade96f1e0b30043eba"
+LOOKBACK_DAYS = 7
+LOOKAHEAD_DAYS = 21
 OUTPUT_FILE = "chms.ics"
+
+MENU_QUERY = """
+query CalendarMeals($breakfast: String!, $lunch: String!, $start: String!, $end: String!) {
+    breakfast: menuType(id: $breakfast) {
+        ...DatedItems
+    }
+    lunch: menuType(id: $lunch) {
+        ...DatedItems
+    }
+}
+
+fragment DatedItems on MenuType {
+    items(start_date: $start, end_date: $end) {
+        date
+        hidden
+        product {
+            name
+        }
+    }
+}
+"""
 
 
 def parse_args():
-    p = argparse.ArgumentParser(description="LinqConnect → iCal converter")
-    p.add_argument("--building-id", default=os.getenv("BUILDING_ID", DEFAULT_BUILDING_ID))
-    p.add_argument("--district-id", default=os.getenv("DISTRICT_ID", DEFAULT_DISTRICT_ID))
-    p.add_argument("--output", default=os.getenv("OUTPUT_FILE", OUTPUT_FILE))
-    p.add_argument("--lookback", type=int, default=int(os.getenv("LOOKBACK_DAYS", LOOKBACK_DAYS)))
-    p.add_argument("--lookahead", type=int, default=int(os.getenv("LOOKAHEAD_DAYS", LOOKAHEAD_DAYS)))
-    return p.parse_args()
+    parser = argparse.ArgumentParser(description="School Nutrition & Fitness → iCal converter")
+    parser.add_argument(
+        "--breakfast-menu-type-id",
+        default=os.getenv("BREAKFAST_MENU_TYPE_ID") or BREAKFAST_MENU_TYPE_ID,
+    )
+    parser.add_argument(
+        "--lunch-menu-type-id",
+        default=os.getenv("LUNCH_MENU_TYPE_ID") or LUNCH_MENU_TYPE_ID,
+    )
+    parser.add_argument("--output", default=os.getenv("OUTPUT_FILE", OUTPUT_FILE))
+    parser.add_argument("--lookback", type=int, default=int(os.getenv("LOOKBACK_DAYS", LOOKBACK_DAYS)))
+    parser.add_argument("--lookahead", type=int, default=int(os.getenv("LOOKAHEAD_DAYS", LOOKAHEAD_DAYS)))
+    return parser.parse_args()
 
 
-def fmt_date(d: date) -> str:
-    """Format a date the way the LinqConnect API expects: m-d-YYYY."""
-    return f"{d.month}-{d.day}-{d.year}"
-
-
-def fetch_menu(building_id: str, district_id: str, start: date, end: date) -> dict:
-    """Call the FamilyMenu endpoint and return parsed JSON."""
-    params = {
-        "buildingId": building_id,
-        "districtId": district_id,
-        "startDate": fmt_date(start),
-        "endDate": fmt_date(end),
+def fetch_menus(breakfast_id: str, lunch_id: str, start: date, end: date) -> dict:
+    variables = {
+        "breakfast": breakfast_id,
+        "lunch": lunch_id,
+        "start": start.strftime("%m/%d/%Y"),
+        "end": end.strftime("%m/%d/%Y"),
     }
-    print(f"  Fetching {API_BASE}  {fmt_date(start)} → {fmt_date(end)} …")
-    resp = requests.get(API_BASE, params=params, timeout=60, headers={"Accept": "application/json", "User-Agent": "LinqConnect Menu iCal Generator/1.0"})
-    resp.raise_for_status()
-    return resp.json()
+    response = requests.post(API_URL, json={"query": MENU_QUERY, "variables": variables}, timeout=60)
+    response.raise_for_status()
+    payload = response.json()
+    if payload.get("errors"):
+        messages = "; ".join(error["message"] for error in payload["errors"])
+        raise ValueError(f"School Nutrition & Fitness API error: {messages}")
+    return payload["data"]
 
 
-def extract_meals(data: dict) -> list[dict]:
-    """
-    Walk the API response and return a flat list of dicts:
-        { "date": date, "session": "Lunch"|"Breakfast", "items": ["ITEM A", …] }
+def extract_meals(data: dict, start: date, end: date) -> list[dict]:
+    """Group visible dishes by school date and meal."""
+    meals_by_date_and_session: dict[tuple[date, str], list[str]] = {}
+    for session in ("Breakfast", "Lunch"):
+        menu = data.get(session.lower())
+        if not isinstance(menu, dict) or not isinstance(menu.get("items"), list):
+            raise ValueError(f"School Nutrition & Fitness response is missing {session.lower()} items")
 
-    The API nests data as:
-        FamilyMenuSessions[]
-          .ServingSession          ("Breakfast" | "Lunch" | …)
-          .MenuPlans[]
-            .Days[]
-              .Date                ("1/18/2023")
-              --- newer format ---
-              .MenuMeals[]
-                .RecipeCategories[]
-                  .CategoryName
-                  .Recipes[].RecipeName
-              --- older format ---
-              .RecipeCategories[]
-                .CategoryName
-                .Recipes[].RecipeName
-    """
-    meals: list[dict] = []
+        for item in menu["items"]:
+            if item.get("hidden") in (True, "1"):
+                continue
 
-    for session in data.get("FamilyMenuSessions", []):
-        session_name = session.get("ServingSession", "Meal")
-        # Normalize to "Breakfast" or "Lunch"
-        if "breakfast" in session_name.lower():
-            session_label = "Breakfast"
-        elif "lunch" in session_name.lower():
-            session_label = "Lunch"
-        elif "dinner" in session_name.lower():
-            session_label = "Dinner"
-        elif "snack" in session_name.lower():
-            session_label = "Snack"
-        else:
-            session_label = session_name
+            product = item.get("product") or {}
+            name = (product.get("name") or "").strip()
+            if not name or name.casefold() == "no school today":
+                continue
 
-        for plan in session.get("MenuPlans", []):
-            for day in plan.get("Days", []):
-                raw_date = day.get("Date", "")
-                try:
-                    meal_date = datetime.strptime(raw_date, "%m/%d/%Y").date()
-                except ValueError:
-                    try:
-                        meal_date = datetime.strptime(raw_date, "%Y-%m-%dT%H:%M:%S").date()
-                    except ValueError:
-                        print(f"    ⚠ skipping unparseable date: {raw_date}")
-                        continue
+            meal_date = datetime.strptime(item["date"], "%m/%d/%Y").date()
+            if start <= meal_date <= end:
+                meals_by_date_and_session.setdefault((meal_date, session), []).append(name)
 
-                recipe_names: list[str] = []
-
-                # ── newer format: Days[].MenuMeals[].RecipeCategories[] ──
-                for menu_meal in day.get("MenuMeals", []):
-                    for cat in menu_meal.get("RecipeCategories", []):
-                        for recipe in cat.get("Recipes", []):
-                            name = recipe.get("RecipeName", "").strip()
-                            if name:
-                                recipe_names.append(name)
-
-                # ── older format: Days[].RecipeCategories[] directly ──
-                if not recipe_names:
-                    for cat in day.get("RecipeCategories", []):
-                        for recipe in cat.get("Recipes", []):
-                            name = recipe.get("RecipeName", "").strip()
-                            if name:
-                                recipe_names.append(name)
-
-                if recipe_names:
-                    meals.append({
-                        "date": meal_date,
-                        "session": session_label,
-                        "items": recipe_names,
-                    })
-
-    return meals
+    return [
+        {"date": meal_date, "session": session, "items": items}
+        for (meal_date, session), items in sorted(meals_by_date_and_session.items())
+    ]
 
 
 def build_calendar(meals: list[dict]) -> Calendar:
     """Build an iCalendar object from the extracted meals."""
     cal = Calendar()
-    cal.add("prodid", "-//LinqConnect Menu//EN")
+    cal.add("prodid", "-//MMUUSD School Menu//EN")
     cal.add("version", "2.0")
     cal.add("x-wr-calname", "School Menu")
-    cal.add("x-wr-caldesc", "Daily school meal menu from LinqConnect")
+    cal.add("x-wr-caldesc", "Daily school meal menu from School Nutrition & Fitness")
     cal.add("method", "PUBLISH")
     # Refresh every 12 hours when used as a subscription
     cal.add("x-published-ttl", "PT12H")
@@ -156,10 +120,10 @@ def build_calendar(meals: list[dict]) -> Calendar:
         ev.add("description", description)
         ev.add("dtstart", meal["date"])  # all-day event
         ev.add("dtend", meal["date"] + timedelta(days=1))
-        ev.add("dtstamp", datetime.utcnow())
+        ev.add("dtstamp", datetime.now(timezone.utc))
         ev.add("transp", "TRANSPARENT")  # don't block the calendar
 
-        # Stable UID so re-runs update rather than duplicate
+        # Keep the existing UIDs so events update across the source change.
         uid_seed = f"{meal['date'].isoformat()}-{meal['session']}"
         uid = sha256(uid_seed.encode()).hexdigest()[:16] + "@linqconnect-menu"
         ev.add("uid", uid)
@@ -176,17 +140,15 @@ def main():
     start = today - timedelta(days=args.lookback)
     end = today + timedelta(days=args.lookahead)
 
-    print(f"LinqConnect → iCal  |  window {start} … {end}")
-    data = fetch_menu(args.building_id, args.district_id, start, end)
-
-    meals = extract_meals(data)
+    print(f"School Nutrition & Fitness → iCal  |  window {start} … {end}")
+    data = fetch_menus(args.breakfast_menu_type_id, args.lunch_menu_type_id, start, end)
+    meals = extract_meals(data, start, end)
     print(f"  Extracted {len(meals)} meal events")
 
     if not meals:
         print("  ⚠ No meals found — writing an empty calendar anyway.")
 
     cal = build_calendar(meals)
-
     with open(args.output, "wb") as f:
         f.write(cal.to_ical())
 

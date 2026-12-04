@@ -32,8 +32,8 @@ jobs:
 
       - name: Generate iCal file
         env:
-          BUILDING_ID: ${{ vars.BUILDING_ID || '930a6424-06f4-ed11-84af-fa270f46f553' }}
-          DISTRICT_ID: ${{ vars.DISTRICT_ID || 'd9bd5361-fbf3-ed11-84ae-8f8c34831c13' }}
+          BREAKFAST_MENU_TYPE_ID: ${{ vars.BREAKFAST_MENU_TYPE_ID }}
+          LUNCH_MENU_TYPE_ID: ${{ vars.LUNCH_MENU_TYPE_ID }}
         run: |
           mkdir -p _site
           python generate_ical.py --output _site/chms.ics
